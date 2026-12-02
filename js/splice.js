@@ -32,6 +32,24 @@ const TAG = {
   phrases: 'd01a7496-11b5-45a0-a2d9-5930a4295dac',
   male: 'cc7f6a71-6706-4ae0-b4f9-c611539f9afa',
   female: '27eb920a-144d-4497-9242-edc8c035b8bf',
+  shouts: 'daf71f70-bede-4a89-abbf-889b6d9a92a9',
+  chops: 'fa9ade95-8173-4985-9de5-35d9d56cdf5b',
+  spoken: '9c584986-0a88-420e-9260-8f7bb140207f',
+  // 音色・質感（2026-12-02 に絞り込みが効くことを確認。重ねすぎると0件になるので、既定でオンにするのは1つまで）
+  punchy: '36c273a3-8710-47ad-b8bf-2eae11c93939',
+  short: '88e60e83-08c7-4dcf-bbac-297353f1d3e0',
+  long: 'f5951e4f-842b-4688-a469-499bbf823094',
+  tight: '06167eef-9755-448e-bb4c-04dca4a067b5',
+  deep: '278bd64f-f4bb-4885-a065-a447b3d7c6c6',
+  hard: '51c4e1b2-08f7-4e3c-9795-714e5cc592d1',
+  soft: '9f2cfa64-5c5b-4f72-8239-5fd4156a486a',
+  distorted: '265e6e66-692b-48b5-b15a-09b6aaf46bb4',
+  wet: '4a3ee9c8-2289-4a70-b61c-48d722c8ebbc',
+  dry: 'efe680e7-43b7-42d1-a942-f58d02656a3f',
+  sub: '2d608c6f-202f-4ac7-8e26-e1cf36941108',
+  metallic: '5efdeabd-0e1e-4600-98f2-164e7bef51a8',
+  noise: 'fd384fd2-6138-4152-9867-7c84688a01e5',
+  transitions: 'da141287-e737-4980-babe-820eb078870e',
   // ジャンル
   trap: 'db48570c-6e15-4f8b-8fdb-c63b2d26cc66',
   hiphop: '5b78c4d9-4555-464f-bce2-5961c74b6446',
@@ -67,13 +85,13 @@ export const CATEGORY_TAGS = {
   zap: ['fx', 'science fiction'],
   glitch: ['fx', 'glitch'],
   texture: ['fx', 'textures'],
-  vocal_shout: ['vocals', 'adlib'],
-  vocal_chop: ['vocals'],
+  vocal_shout: ['vocals', 'shouts'],
+  vocal_chop: ['vocals', 'chops'],
   vocal_phrase: ['vocals', 'phrases'],
 };
 
 // タグだけでは区別できない種類は、検索語でも補う
-const CATEGORY_WORDS = { downlifter: 'downlifter', whoosh: 'whoosh', zap: 'laser', vocal_chop: 'chop' };
+const CATEGORY_WORDS = { downlifter: 'downlifter', whoosh: 'whoosh', zap: 'laser' };
 
 export const GENRES = [
   { id: 'trap', label: 'Trap' },

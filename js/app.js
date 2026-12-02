@@ -1,5 +1,6 @@
 import { analyze, classify, describe, noteOf, CATEGORIES, FAMILIES, KEYED } from './classify.js';
 import { buildSpliceUrl, GENRES } from './splice.js';
+import { adjust, remember } from './memory.js';
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -29,9 +30,13 @@ const state = {
   transcript: '',     // 音声認識で拾った言葉
   phrase: '',         // ボイスの検索語（認識結果を手で直せる）
   listen: false,      // 言葉の認識を使うか
+  remembered: false,  // この録音の判定を覚えたか
+  view: null,         // 結果の波形の表示範囲
+  audioUrl: null,     // 再生用のWAV
 };
 
-const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const AC = window.AudioContext || window.webkitAudioContext;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- 表示窓 ----------
 
@@ -49,6 +54,7 @@ function setMode(mode, label, message = '') {
 
 function clearResult() {
   state.features = null;
+  state.view = null;
   state.category = null;
   el.readout.hidden = true;
   el.controls.hidden = true;
@@ -108,20 +114,38 @@ function clearScope() {
 
 // ---------- 録音 ----------
 
-async function ensureContext() {
-  if (!state.ctx) state.ctx = new (window.AudioContext || window.webkitAudioContext)();
-  if (state.ctx.state !== 'running') await state.ctx.resume();
-  return state.ctx;
+// iPhone では、別のアプリやタブから戻ると AudioContext が止まったまま戻らないことがある。
+// そのため録音のたびに作り直し、ページを離れたら閉じる。作るのは必ずボタンを押した直後（同期的に）。
+function dropContext() {
+  const c = state.ctx;
+  state.ctx = null;
+  if (c && c.state !== 'closed') c.close().catch(() => {});
 }
 
-async function startRecording() {
+function freshContext() {
+  dropContext();
+  const ctx = new AC();
+  state.ctx = ctx;
+  ctx.resume().catch(() => {});
+  return ctx;
+}
+
+async function ensureContext() {
+  let ctx = state.ctx;
+  if (!ctx || ctx.state === 'closed' || ctx.state === 'interrupted') ctx = freshContext();
+  if (ctx.state !== 'running') await Promise.race([ctx.resume().catch(() => {}), wait(800)]);
+  return ctx;
+}
+
+async function startRecording({ retry = false } = {}) {
   if (!navigator.mediaDevices?.getUserMedia) {
     setMode('error', 'NO MIC', 'このページでは録音できません。HTTPS のページで開くか、「ファイル」から音声を選んでください。');
     return;
   }
+  stopPlayback();
   let ctx;
   try {
-    ctx = await ensureContext();
+    ctx = freshContext(); // ボタンを押した流れのまま作る（iPhone で音が止まったままになるのを防ぐ）
   } catch {
     setMode('error', 'ERROR', '音声の処理を開始できませんでした。ページを読み込み直してください。');
     return;
@@ -138,6 +162,8 @@ async function startRecording() {
       : 'マイクが見つかりませんでした。接続を確かめるか、「ファイル」から音声を選んでください。');
     return;
   }
+  if (state.ctx !== ctx) { stream.getTracks().forEach((t) => t.stop()); return; } // 許可を待つ間にページを離れた
+  if (ctx.state !== 'running') await Promise.race([ctx.resume().catch(() => {}), wait(800)]);
 
   const src = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(2048, 1, 1);
@@ -145,14 +171,23 @@ async function startRecording() {
   sink.gain.value = 0;
   const rec = {
     stream, src, proc, sink, chunks: [], total: 0, sr: ctx.sampleRate,
-    floor: null, floorSamples: [], onset: false, peak: 0, silent: 0,
+    floor: null, floorSamples: [], onset: false, peak: 0, silent: 0, maxAbs: 0,
     view: new Float32Array(Math.round(ctx.sampleRate * 1.5)), viewPos: 0,
   };
   state.rec = rec;
 
+  // 音が届かない（処理が始まらない、または無音のゼロだけが届く）なら、作り直して一度だけやり直す
+  rec.watchdog = setTimeout(() => {
+    if (state.rec !== rec || rec.maxAbs > 0) return;
+    abortRecording();
+    if (!retry) startRecording({ retry: true });
+    else setMode('error', 'NO INPUT', 'マイクの音が届きませんでした。もう一度 REC を押してください。直らなければページを読み込み直してください。');
+  }, 1500);
+
   proc.onaudioprocess = (e) => {
     if (state.rec !== rec) return;
     const d = new Float32Array(e.inputBuffer.getChannelData(0));
+    for (let i = 0; i < d.length; i += 16) { const a = Math.abs(d[i]); if (a > rec.maxAbs) rec.maxAbs = a; }
     rec.chunks.push(d);
     rec.total += d.length;
     let s = 0;
@@ -190,70 +225,143 @@ async function startRecording() {
   src.connect(proc);
   proc.connect(sink);
   sink.connect(ctx.destination);
-  rec.speech = startSpeech();
 
   el.recBtn.setAttribute('aria-pressed', 'true');
   el.recLabel.textContent = 'STOP';
   setMode('rec', 'REC', '録音中');
 }
 
-function stopRecording({ heard = true } = {}) {
-  const rec = state.rec;
-  if (!rec) return;
-  state.rec = null;
+// 録音をやめて、マイクと処理を片付ける。録れた音は返さない。
+function teardown(rec) {
+  clearTimeout(rec.watchdog);
   rec.proc.onaudioprocess = null;
-  rec.src.disconnect(); rec.proc.disconnect(); rec.sink.disconnect();
+  try { rec.src.disconnect(); rec.proc.disconnect(); rec.sink.disconnect(); } catch {}
   rec.stream.getTracks().forEach((t) => t.stop());
   el.recBtn.setAttribute('aria-pressed', 'false');
   el.recLabel.textContent = 'REC';
   el.meter.style.width = '0%';
+}
+
+function abortRecording() {
+  const rec = state.rec;
+  if (!rec) return;
+  state.rec = null;
+  teardown(rec);
+}
+
+function stopRecording({ heard = true } = {}) {
+  const rec = state.rec;
+  if (!rec) return;
+  state.rec = null;
+  teardown(rec);
 
   if (!heard || !rec.onset) {
-    rec.speech?.abort();
     setMode('error', 'NO SOUND', '音が聞こえませんでした。マイクに近づいて、もう一度録音してください。');
     return;
   }
   const all = new Float32Array(rec.total);
   let o = 0;
   for (const c of rec.chunks) { all.set(c, o); o += c.length; }
-  if (rec.speech) {
+  if (state.listen && words.ready) {
     setMode('busy', 'LISTEN', '言葉を認識中');
-    rec.speech.finish().then((text) => loadSamples(all, rec.sr, { transcript: text }));
+    el.recBtn.disabled = true;
+    transcribe(all, rec.sr).then((text) => loadSamples(all, rec.sr, { transcript: text }));
   } else {
     loadSamples(all, rec.sr);
   }
 }
 
-// ---------- 言葉の認識（オンにしたときだけ） ----------
+// ---------- 言葉の認識（オンにしたときだけ。端末内の Whisper で、音声は外に出ない） ----------
 
-function startSpeech() {
-  if (!state.listen || !Recognition) return null;
-  let text = '', done;
-  const finished = new Promise((r) => { done = r; });
-  const r = new Recognition();
-  r.lang = 'en-US';
-  r.interimResults = false;
-  r.maxAlternatives = 1;
-  r.continuous = false;
-  r.onresult = (e) => { text = [...e.results].map((x) => x[0].transcript).join(' ').trim(); };
-  r.onend = () => done(text);
-  r.onerror = () => {};
-  try { r.start(); } catch { return null; }
-  return {
-    abort() { try { r.abort(); } catch {} },
-    // 録音を止めてから結果を待つ。返事がなければ1.5秒で諦める。
-    finish() {
-      try { r.stop(); } catch {}
-      return Promise.race([finished, new Promise((res) => setTimeout(() => res(text), 1500))]);
-    },
+const words = { worker: null, ready: false, failed: false, pending: new Map(), seq: 0, loaded: {}, };
+
+function startWords() {
+  if (words.worker || words.failed) return;
+  try {
+    words.worker = new Worker(new URL('./words-worker.js', import.meta.url), { type: 'module' });
+  } catch {
+    words.failed = true;
+    showListenState();
+    return;
+  }
+  words.worker.onmessage = ({ data }) => {
+    if (data.type === 'progress') {
+      words.loaded[data.file] = [data.loaded, data.total];
+      showListenState();
+    } else if (data.type === 'ready') {
+      words.ready = true;
+      showListenState();
+    } else if (data.type === 'text' || data.type === 'error') {
+      const done = words.pending.get(data.id);
+      words.pending.delete(data.id);
+      if (data.type === 'error' && !words.ready) { words.failed = true; words.worker.terminate(); words.worker = null; showListenState(); }
+      done?.(data.type === 'text' ? data.text : '');
+    }
   };
+  words.worker.onerror = () => { words.failed = true; words.worker = null; showListenState(); };
+  words.worker.postMessage({ type: 'load' });
+  showListenState();
+}
+
+function loadPercent() {
+  const v = Object.values(words.loaded);
+  if (!v.length) return 0;
+  const [l, t] = v.reduce(([a, b], [x, y]) => [a + x, b + y], [0, 0]);
+  return Math.floor((l / Math.max(t, 1)) * 100);
+}
+
+// 言葉ボタンの表示：読み込み中は進み具合、使えないときは押せない
+function showListenState() {
+  const label = el.listenBtn.querySelector('span');
+  el.listenBtn.setAttribute('aria-pressed', String(state.listen && !words.failed));
+  el.listenBtn.disabled = words.failed;
+  if (words.failed) label.textContent = '言葉 ×';
+  else if (state.listen && !words.ready) label.textContent = `言葉 ${loadPercent()}%`;
+  else label.textContent = '言葉';
+  el.listenNote.hidden = !(state.listen && !words.ready && !words.failed);
 }
 
 function setListen(on) {
   state.listen = on;
-  el.listenBtn.setAttribute('aria-pressed', String(on));
-  el.listenNote.hidden = !on;
+  if (on) startWords();
+  showListenState();
   try { localStorage.setItem('v2s-listen', on ? '1' : '0'); } catch {}
+}
+
+// Whisper は16kHzで受け取る。範囲ごとの平均で間引く（声の言葉を拾うには十分）。
+function to16k(samples, sr) {
+  if (sr === 16000) return samples;
+  const n = Math.floor(samples.length * 16000 / sr);
+  const out = new Float32Array(n);
+  const r = sr / 16000;
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * r), b = Math.max(a + 1, Math.floor((i + 1) * r));
+    let s = 0;
+    for (let j = a; j < b && j < samples.length; j++) s += samples[j];
+    out[i] = s / (b - a);
+  }
+  return out;
+}
+
+// 言葉でないものを捨てる。Whisper は無音や打撃音に「you」「[Music]」などを当てがちなため。
+const NOT_WORDS = /^(you|thank you|thanks|thank you for watching|thanks for watching|bye|so|uh|um|hmm|mm|boom|bam|bum|dum|doom|dun|pow|pew|psh|pss|tss|ts|ch|chk|tick|ka|kah|ding|whoosh|swoosh|zap)$/;
+function cleanTranscript(t) {
+  const x = t.replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*/g, ' ')
+    .replace(/[^a-z' ]/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  return NOT_WORDS.test(x) ? '' : x;
+}
+
+function transcribe(samples, sr) {
+  if (!words.worker || !words.ready) return Promise.resolve('');
+  const id = ++words.seq;
+  const audio = to16k(samples, sr);
+  return Promise.race([
+    new Promise((res) => {
+      words.pending.set(id, res);
+      words.worker.postMessage({ type: 'run', id, audio }, [audio.buffer]);
+    }),
+    wait(10000).then(() => { words.pending.delete(id); return ''; }),
+  ]).then(cleanTranscript);
 }
 
 // ---------- 解析と結果 ----------
@@ -278,6 +386,7 @@ function runAnalysis(samples, sr) {
   state.sr = sr;
   if (!f.ok) {
     state.features = null;
+    state.view = null;
     el.playBtn.disabled = true;
     setSendEnabled(false);
     setMode('error', f.reason === 'quiet' ? 'TOO QUIET' : 'TOO SHORT',
@@ -286,14 +395,17 @@ function runAnalysis(samples, sr) {
     return;
   }
   state.features = f;
-  state.ranked = classify(f, { hasWords: /[a-z]/i.test(state.transcript) });
-  state.phrase = state.transcript.toLowerCase();
+  state.ranked = adjust(classify(f, { hasWords: /[a-z]/.test(state.transcript) }), f);
+  state.phrase = state.transcript;
+  state.remembered = false;
+  prepareAudio(samples, sr, f);
   el.playBtn.disabled = false;
   const pad = Math.round(sr * 0.08);
-  drawWave(samples, {
+  state.view = {
     from: Math.max(0, f.trim.start - pad), to: Math.min(samples.length, f.trim.end + pad),
     markFrom: f.trim.start, markTo: f.trim.end,
-  });
+  };
+  drawWave(samples, state.view);
   setMode('result', 'RESULT', `判定：${CATEGORIES[state.ranked[0].id].ja}`);
   el.phrase.value = state.phrase;
   selectCategory(state.ranked[0].id, { reveal: true });
@@ -343,7 +455,10 @@ function selectCategory(id, { reveal = false } = {}) {
   }));
 
   const note = f.voiced > 0.3 ? noteOf(f.pitch) : null;
-  state.words = describe(f, id).map((w) => ({ ...w, on: true }));
+  // 音色タグは重ねると0件になりやすいので、既定でオンにするのは一番確かな1つだけ（声域は別枠でオン）
+  const desc = describe(f, id);
+  const first = desc.find((w) => !w.always);
+  state.words = desc.map((w) => ({ ...w, on: Boolean(w.always) || w === first }));
   state.key = note && KEYED.has(id) ? note.name : null;
   state.keyOn = true;
 
@@ -421,31 +536,74 @@ function setSendEnabled(on, href = '#') {
 
 function updateLink() {
   if (!state.category) return;
-  const on = state.words.filter((w) => w.on);
-  const words = on.filter((w) => !w.tag).map((w) => w.word);
-  const tags = on.filter((w) => w.tag).map((w) => w.tag);
-  if (CATEGORIES[state.category].family === 'vocal' && state.phrase.trim()) words.unshift(state.phrase.trim());
+  const tags = state.words.filter((w) => w.on).map((w) => w.tag);
+  const q = [];
+  if (CATEGORIES[state.category].family === 'vocal' && state.phrase.trim()) q.push(state.phrase.trim());
   const key = state.key && state.keyOn ? state.key : null;
-  setSendEnabled(true, buildSpliceUrl({ category: state.category, words, tags, genre: state.genre, key }));
+  setSendEnabled(true, buildSpliceUrl({ category: state.category, words: q, tags, genre: state.genre, key }));
 }
 
 // ---------- 再生 ----------
+// <audio> で鳴らす。iPhone で受話口から鳴る・止まった AudioContext に引きずられる、を避けるため。
 
-let playing = null;
+const player = new Audio();
+player.preload = 'auto';
+let playhead = 0;
+
+function wavBlob(data, sr) {
+  const buf = new ArrayBuffer(44 + data.length * 2);
+  const v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, data.length * 2, true);
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+  const gain = peak > 0 ? Math.min(8, 0.9 / peak) : 1; // 小さく録れても聞こえるよう揃える
+  for (let i = 0; i < data.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, data[i] * gain)) * 0x7fff, true);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+function prepareAudio(samples, sr, f) {
+  stopPlayback();
+  if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
+  const pad = Math.round(sr * 0.03);
+  const a = Math.max(0, f.trim.start - pad), b = Math.min(samples.length, f.trim.end + pad);
+  state.audioFrom = a;
+  state.audioUrl = URL.createObjectURL(wavBlob(samples.subarray(a, b), sr));
+  player.src = state.audioUrl;
+}
+
+function stopPlayback() {
+  cancelAnimationFrame(playhead);
+  if (!player.paused) player.pause();
+  if (state.view && state.samples) drawWave(state.samples, state.view);
+}
+
+function drawPlayhead() {
+  if (!state.view || !state.samples) return;
+  drawWave(state.samples, state.view);
+  const g = el.scope.getContext('2d');
+  const { from, to } = state.view;
+  const i = state.audioFrom + player.currentTime * state.sr;
+  const x = ((i - from) / Math.max(1, to - from)) * g.canvas.width;
+  g.fillStyle = inkColor();
+  g.fillRect(Math.round(x), 0, Math.max(1, Math.round(window.devicePixelRatio || 1)), g.canvas.height);
+  if (!player.paused && !player.ended) playhead = requestAnimationFrame(drawPlayhead);
+  else drawWave(state.samples, state.view);
+}
+
 async function play() {
-  const f = state.features;
-  if (!f || !state.samples) return;
-  const ctx = await ensureContext();
-  if (playing) { try { playing.stop(); } catch {} playing = null; }
-  const pad = Math.round(state.sr * 0.03);
-  const a = Math.max(0, f.trim.start - pad), b = Math.min(state.samples.length, f.trim.end + pad);
-  const buf = ctx.createBuffer(1, b - a, state.sr);
-  buf.copyToChannel(state.samples.subarray(a, b), 0);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  src.connect(ctx.destination);
-  src.start();
-  playing = src;
+  if (!state.features || !state.audioUrl) return;
+  stopPlayback();
+  player.currentTime = 0;
+  try {
+    await player.play();
+    playhead = requestAnimationFrame(drawPlayhead);
+  } catch {
+    setMode('error', 'NO PLAY', '再生できませんでした。消音モードを切るか、音量を上げてからもう一度押してください。');
+  }
 }
 
 // ---------- ファイル ----------
@@ -462,7 +620,12 @@ async function loadFile(file) {
       const d = audio.getChannelData(ch);
       for (let i = 0; i < n; i++) mono[i] += d[i] / audio.numberOfChannels;
     }
-    loadSamples(mono, audio.sampleRate);
+    let transcript = '';
+    if (state.listen && words.ready) {
+      setMode('busy', 'LISTEN', '言葉を認識中');
+      transcript = await transcribe(mono, audio.sampleRate);
+    }
+    loadSamples(mono, audio.sampleRate, { transcript });
   } catch {
     setMode('error', 'ERROR', 'このファイルは読み込めませんでした。WAV、MP3、M4A などの音声ファイルを選んでください。');
   }
@@ -475,10 +638,25 @@ el.recBtn.addEventListener('click', () => {
   else startRecording();
 });
 el.playBtn.addEventListener('click', play);
+// 結果の波形を押しても鳴らせる
+el.scope.parentElement.addEventListener('click', () => { if (el.unit.dataset.phase === 'result') play(); });
+// Splice へ進んだ判定を、この端末の例として覚える（1回の録音につき1度）
+el.sendBtn.addEventListener('click', () => {
+  if (state.features && state.category && !state.remembered) { remember(state.features, state.category); state.remembered = true; }
+});
+// ページを離れたら録音をやめ、AudioContext を閉じる。戻ってきたら次の REC で作り直す。
+function leave() {
+  if (state.rec) { abortRecording(); setMode('standby', 'STANDBY', ''); }
+  stopPlayback();
+  dropContext();
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) leave(); });
+window.addEventListener('pagehide', leave);
+window.addEventListener('pageshow', (e) => { if (e.persisted) { dropContext(); el.recBtn.disabled = false; } });
 el.fileInput.addEventListener('change', () => { loadFile(el.fileInput.files[0]); el.fileInput.value = ''; });
 el.phrase.addEventListener('input', () => { state.phrase = el.phrase.value; updateLink(); });
 el.phrase.addEventListener('keydown', (e) => { if (e.key === 'Enter') el.phrase.blur(); });
-if (Recognition) {
+if ('Worker' in window && typeof WebAssembly === 'object') {
   el.listenBtn.hidden = false;
   el.listenBtn.addEventListener('click', () => setListen(!state.listen));
   let saved = '0';
@@ -486,9 +664,6 @@ if (Recognition) {
   setListen(saved === '1');
 }
 window.addEventListener('resize', () => {
-  if (state.features && state.samples) {
-    const f = state.features, pad = Math.round(state.sr * 0.08);
-    drawWave(state.samples, { from: Math.max(0, f.trim.start - pad), to: Math.min(state.samples.length, f.trim.end + pad), markFrom: f.trim.start, markTo: f.trim.end });
-  }
+  if (state.view && state.samples) drawWave(state.samples, state.view);
 });
 clearScope();

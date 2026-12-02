@@ -114,6 +114,7 @@ body {
 .unit[data-phase="idle"] .lcd-glass { flex: 1; }
 .unit[data-phase="idle"] .lcd-scope { flex: 1; min-height: 72px; }
 .lcd-scope { position: relative; height: 72px; border-bottom: 1px dashed oklch(0.27 0.055 145 / 0.35); }
+.unit[data-phase="result"] .lcd-scope { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .lcd-scope canvas { position: absolute; inset: 0 0 4px; width: 100%; height: calc(100% - 4px); display: block; }
 .meter {
   position: absolute; left: 0; right: 0; bottom: -1px; height: 4px;
@@ -237,7 +238,7 @@ body {
 .deck-side { display: flex; gap: 10px; }
 .deck-side.left { justify-content: flex-end; }
 .deck-side.right { justify-content: flex-start; }
-.listen-note { margin: -4px 0 0; text-align: center; font-size: 12px; line-height: 1.5; color: var(--silk-dim); }
+.listen-note { margin: -4px 0 0; text-align: center; text-wrap: balance; font-size: 12px; line-height: 1.5; color: var(--silk-dim); }
 .listen-note[hidden], .unit[data-phase="result"] .listen-note { display: none; }
 .side-key[aria-pressed="true"] { background: var(--key-on); color: var(--key-on-ink); box-shadow: 0 1px 2px oklch(0 0 0 / 0.5), inset 0 -2px 0 oklch(0 0 0 / 0.12); }
 .side-key {

@@ -344,28 +344,54 @@ export function classify(f, { hasWords = false } = {}) {
     .sort((a, b) => b.score - a.score);
 }
 
-// 種類ごとの「普通」と比べて特徴語を付ける。利用者が外せる提案として返す。
+// 録った音の特徴を、Splice の音色タグに置き換える。
+// 返す順は確からしい順。タグを重ねると0件になりやすいので、既定でオンにするのは先頭の1つだけ（声域は別枠）。
 export function describe(f, categoryId) {
   const cat = CATEGORIES[categoryId];
   const t = cat?.typical ?? { c: 1500, d: 0.3 };
+  const fam = cat?.family;
   const out = [];
-  if (cat?.family === 'vocal') {
-    // 声は明るさより声域が検索に効く
+  const add = (tag, ja, strength, extra = {}) => out.push({ id: tag, tag, word: tag, ja, strength, ...extra });
+
+  if (fam === 'vocal') {
+    // 声は明るさより声域が検索に効く。声域は他のタグと別に、既定でオン。
     if (f.voiced > 0.3 && f.pitch > 0) {
-      if (f.pitch < 165) out.push({ id: 'male', word: 'male', ja: '男性', tag: 'male' });
-      else if (f.pitch > 190) out.push({ id: 'female', word: 'female', ja: '女性', tag: 'female' });
+      if (f.pitch < 165) add('male', '男性', 9, { always: true });
+      else if (f.pitch > 190) add('female', '女性', 9, { always: true });
     }
     return out;
   }
-  const bright = Math.log2(f.centroid / t.c);
-  if (bright > 0.6) out.push({ id: 'bright', word: 'bright', ja: '明るい' });
-  else if (bright < -0.6) out.push({ id: 'dark', word: 'dark', ja: '暗い' });
-  const len = Math.log2(f.duration / t.d);
-  if (len < -0.8) out.push({ id: 'short', word: 'short', ja: '短い' });
-  else if (len > 0.8) out.push({ id: 'long', word: 'long', ja: '長い' });
-  if (cat?.family === 'drums' && f.attack < 0.012 && f.decay < 0.12) out.push({ id: 'punchy', word: 'punchy', ja: 'パンチ' });
-  if (f.clipRatio > 0.02) out.push({ id: 'distorted', word: 'distorted', ja: '歪み' });
-  return out;
+
+  const bright = Math.log2(f.centroid / t.c);   // 種類の典型より明るいか（オクターブ）
+  const len = Math.log2(f.duration / t.d);       // 種類の典型より長いか
+  const hardAttack = f.attack < 0.012;
+  const tail = f.decay > 0 ? f.duration / Math.max(f.decay, 0.01) : 1;
+
+  if (fam === 'drums') {
+    if (hardAttack && f.decay < 0.12) add('punchy', 'パンチ', 2 + (0.012 - f.attack) * 100);
+    if (len < -0.8) add(categoryId.startsWith('hat') || categoryId === 'snare' ? 'tight' : 'short', '短い', -len);
+    else if (len > 0.8) add('long', '長い', len);
+    if (bright < -0.6) add(categoryId === 'kick' || categoryId === 'tom' ? 'deep' : 'soft', categoryId === 'kick' || categoryId === 'tom' ? '低く太い' : '柔らかい', -bright);
+    else if (bright > 0.6) add(categoryId === 'kick' || categoryId === 'snare' || categoryId === 'clap' ? 'hard' : 'metallic', categoryId === 'kick' || categoryId === 'snare' || categoryId === 'clap' ? '硬い' : '金属的', bright);
+    if (!hardAttack && f.attack > 0.03) add('soft', '柔らかい', Math.min(2, f.attack * 30));
+  } else if (fam === 'tonal') {
+    if ((categoryId === '808' || categoryId === 'bass') && f.pitch > 0 && f.pitch < 70) add('sub', 'サブ', 2);
+    if (len < -0.8) add('short', '短い', -len);
+    else if (len > 0.8) add('long', '長い', len);
+    if (bright < -0.6) add('deep', '低く太い', -bright);
+    if (f.flatness > 0.3 && f.voiced > 0.3) add('distorted', '歪み', (f.flatness - 0.3) * 8);
+  } else if (fam === 'fx') {
+    if (len > 0.8) add('long', '長い', len);
+    else if (len < -0.8) add('short', '短い', -len);
+    if (f.flatness > 0.4) add('noise', 'ノイズ', (f.flatness - 0.4) * 6);
+    if (tail > 2.5 && f.sustain < 0.4) add('wet', '残響', Math.min(2, tail / 3));
+  }
+  if (f.clipRatio > 0.02) add('distorted', '歪み', 3 + f.clipRatio * 20);
+
+  // 同じタグが2回出たら強い方だけ残す
+  const best = new Map();
+  for (const w of out) if (!best.has(w.id) || best.get(w.id).strength < w.strength) best.set(w.id, w);
+  return [...best.values()].sort((x, y) => y.strength - x.strength);
 }
 
 // Spliceのキー絞り込みに使うのは音程が意味を持つ種類だけ
