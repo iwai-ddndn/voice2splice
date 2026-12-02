@@ -48,6 +48,9 @@ export function noteOf(hz) {
 
 // ---------- 特徴量 ----------
 
+// スペクトルの形を測る帯域の境目（Hz）。12kHz より上は端末のマイクで差が大きいので使わない。
+const BAND_EDGES = [60, 120, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000];
+
 export function analyze(input, sr) {
   // 直流成分を除く
   let mean = 0;
@@ -122,6 +125,10 @@ export function analyze(input, sr) {
   const binHz = sr / N;
   let wSum = 0, cSum = 0, flatSum = 0, lowSum = 0, highSum = 0, totSum = 0;
   const centroids = [];
+  // 帯域ごとの強さ（スペクトルの形）。音全体と、立ち上がり40msの2つ。
+  const bandK = BAND_EDGES.map((hz) => Math.min(N / 2, Math.max(1, Math.round(hz / binHz))));
+  const bandAll = new Float64Array(BAND_EDGES.length - 1), bandHead = new Float64Array(BAND_EDGES.length - 1);
+  const headEnd = s0 + Math.round(sr * 0.04);
   const re = new Float64Array(N), im = new Float64Array(N);
   for (let o = s0; o < s1; o += specHop) {
     let e = 0;
@@ -141,6 +148,12 @@ export function analyze(input, sr) {
       if (hz > 4000) high += pw;
     }
     const c = pc / p;
+    for (let b = 0; b < bandAll.length; b++) {
+      let bp = 0;
+      for (let k = bandK[b]; k < bandK[b + 1]; k++) bp += re[k] * re[k] + im[k] * im[k];
+      bandAll[b] += bp;
+      if (o < headEnd) bandHead[b] += bp;
+    }
     // 平坦度は「音の中心の帯域（重心の1/2〜2倍）」の中だけで測る。
     // 帯域の狭いノイズ（ツッ、シャー）は帯域内で平ら、声の倍音は山と谷がある。
     let lp = 0, ll = 0, lc = 0;
@@ -158,6 +171,12 @@ export function analyze(input, sr) {
   const flatness = flatSum / wSum;
   const lowRatio = lowSum / totSum;
   const highRatio = highSum / totSum;
+  const shape = (arr) => {
+    const db = [...arr].map((v) => 10 * Math.log10(v + 1e-12));
+    const m = db.reduce((a, b) => a + b, 0) / db.length;
+    return db.map((v) => v - m);
+  };
+  const bands = shape(bandAll), headBands = shape(bandHead);
 
   // 明るさの変化（前半と後半の重心を比べる、オクターブ単位）
   const third = Math.max(1, Math.floor(centroids.length / 3));
@@ -236,13 +255,32 @@ export function analyze(input, sr) {
     ok: true,
     duration, attack, decay, sustain, onsets,
     centroid, centroidSlope, flatness, lowRatio, highRatio,
-    voiced, pitch, pitchSlope, pitchStd, clipRatio,
+    voiced, pitch, pitchSlope, pitchStd, clipRatio, bands, headBands,
     trim: { start: s0, end: s1 },
   };
 }
 
 
 // ---------- 判定 ----------
+
+import { DRUM_MODEL } from './drum-model.js';
+import { drumVector } from './drum-vector.js';
+
+// キック・スネア・クローズドハット・オープンハットの確からしさ（合計1）。
+// AVP データセットで学習したロジスティック回帰。知らない人の声マネで約71%当たる。
+export function drumProbs(f) {
+  if (!f.bands) return null;
+  const m = DRUM_MODEL;
+  const x = drumVector(f).map((v, d) => (v - m.mean[d]) / m.std[d]);
+  const z = m.W2.map((w, k) => w.reduce((a, wv, j) => a + wv * x[j], m.b2[k]));
+  const mx = Math.max(...z), e = z.map((v) => Math.exp(v - mx)), se = e.reduce((a, b) => a + b, 0);
+  return Object.fromEntries(m.classes.map((c, k) => [c, e[k] / se]));
+}
+
+// 短く1回だけ鳴る音か（声マネのドラムの95%は0.5秒未満だった）
+const PERC_TUNE = { strength: 0.4, floor: 0.6, mix: 0, other: 0.7 };
+export function setPercTune(t) { Object.assign(PERC_TUNE, t); }
+export function getPercTune() { return { ...PERC_TUNE }; }
 
 // x が [lo, hi] にあれば 1、外れると対数距離に応じて下がる
 function band(x, lo, hi, soft = 0.6) {
@@ -320,16 +358,16 @@ export function classify(f, { hasWords = false } = {}) {
     tom:         band(C, 250, 1400, 0.6) * band(D, 0.1, 0.5, 0.5) * (0.3 + 0.7 * V) * band(f.pitch || 0, 140, 400, 0.4) * 0.7 * single * notWords,
     perc:        band(C, 700, 4500, 0.7) * band(D, 0.02, 0.15, 0.6) * 0.45 * single * notWords,
 
-    808:         band(C, 80, 800, 0.6) * band(D, 0.4, 3, 0.5) * (0.3 + 0.7 * V) * (0.4 + 0.6 * lowPitch) * lin(sweepUp, -9, 0.4, 0.3) * single * notWords,
-    bass:        band(C, 150, 1200, 0.6) * band(D, 0.2, 2, 0.6) * (0.2 + 0.8 * V) * band(f.pitch || 0, 60, 260, 0.5) * lin(f.sustain, 0.55, 1, 0.08) * 0.85 * single * notWords,
-    stab:        band(C, 500, 4000, 0.6) * band(D, 0.08, 0.5, 0.6) * (0.2 + 0.8 * V) * band(f.pitch || 0, 180, 1000, 0.5) * steadyPitch * 0.9 * single * notWords,
+    808:         band(C, 80, 800, 0.6) * band(D, 0.45, 3, 0.35) * (0.3 + 0.7 * V) * (0.4 + 0.6 * lowPitch) * lin(sweepUp, -9, 0.4, 0.3) * single * notWords,
+    bass:        band(C, 150, 1200, 0.6) * band(D, 0.35, 2, 0.4) * (0.2 + 0.8 * V) * band(f.pitch || 0, 60, 260, 0.5) * lin(f.sustain, 0.55, 1, 0.08) * 0.85 * single * notWords,
+    stab:        band(C, 500, 4000, 0.6) * band(D, 0.08, 0.5, 0.6) * (0.2 + 0.8 * V) * band(f.pitch || 0, 180, 1000, 0.5) * steadyPitch * lin(f.centroidSlope, -1.2, 1.2, 0.6) * 0.9 * single * notWords,
     lead:        band(C, 500, 4000, 0.6) * band(D, 0.5, 4, 0.5) * (0.2 + 0.8 * V) * band(f.pitch || 0, 180, 1200, 0.5) * steadyPitch * lin(f.sustain, 0.4, 1, 0.2) * 0.8 * single * notWords,
 
-    riser:       band(D, 0.5, 6, 0.5) * lin(sweepUp, 0.6, 10, 0.3) * single * notWords,
-    downlifter:  band(D, 0.5, 6, 0.5) * lin(sweepDown, 0.8, 10, 0.3) * single * notWords,
-    whoosh:      band(D, 0.3, 1.6, 0.5) * (0.2 + 0.8 * noisy) * swell * band(C, 600, 6000, 0.6) * 0.9 * single * notWords,
+    riser:       band(D, 0.7, 6, 0.3) * lin(sweepUp, 0.6, 10, 0.3) * single * notWords,
+    downlifter:  band(D, 0.7, 6, 0.3) * lin(sweepDown, 0.8, 10, 0.3) * single * notWords,
+    whoosh:      band(D, 0.45, 1.6, 0.35) * (0.2 + 0.8 * noisy) * swell * band(C, 600, 6000, 0.6) * 0.9 * single * notWords,
     impact:      band(D, 0.6, 4, 0.5) * band(f.attack, 0, 0.02, 1) * band(C, 300, 3000, 0.6) * (0.3 + 0.7 * noisy) * 0.6 * single * notWords,
-    zap:         band(D, 0.08, 0.6, 0.5) * (0.3 + 0.7 * V) * lin(-f.pitchSlope, 7, 60, 3) * 1.2 * single * notWords,
+    zap:         band(D, 0.08, 0.6, 0.5) * (0.3 + 0.7 * V) * band(f.pitch || 0, 350, 2500, 0.5) * lin(-f.pitchSlope, 7, 60, 3) * 1.2 * single * notWords,
     glitch:      band(D, 0.2, 2, 0.6) * lin(f.onsets, 4, 40, 1.2) * (1 - 0.6 * V) * 1.1 * notWords,
     texture:     band(D, 1.2, 10, 0.5) * lin(f.sustain, 0.6, 1, 0.15) * lin(Math.abs(f.centroidSlope), 0, 0.4, 0.3) * 0.8 * single * notWords,
 
@@ -337,6 +375,27 @@ export function classify(f, { hasWords = false } = {}) {
     vocal_chop:  band(D, 0.15, 1.5, 0.5) * Vs * band(f.pitch || 0, 150, 900, 0.5) * steadyPitch * 0.55 * (hasWords ? 2 : 1),
     vocal_phrase:band(D, 1, 8, 0.5) * (0.3 + 0.7 * V) * lin(f.onsets, 3, 40, 1) * movingPitch * 0.8 * words,
   };
+
+  // ドラム4種類は学習したモデルで振り分ける。規則は「ドラムらしさの合計」だけに使う。
+  const probs = drumProbs(f);
+  if (probs) {
+    // 音程がまっすぐ澄んでいる音（シンセのスタブなど）は、口の打撃音より楽器の声マネに近い
+    const pure = lin(V, 0.9, 1, 0.05) * steadyPitch * lin(f.centroidSlope, -0.5, 0.5, 0.3);
+    const perc = band(D, 0.03, 0.45, 0.4) * (f.onsets <= 2 ? 1 : 0.3) * notWords;
+    const ruleMass = s.kick + s.snare + s.hat_closed + s.hat_open;
+    const mass = Math.max(ruleMass, PERC_TUNE.floor * perc);
+    // 学習データと違う音（合成音や別のマイク）で外れすぎないよう、規則の配分を少し混ぜる
+    const rule = Object.fromEntries(Object.keys(probs).map((c) => [c, ruleMass > 0 ? s[c] / ruleMass : 0.25]));
+    for (const c of Object.keys(probs)) s[c] = mass * ((1 - PERC_TUNE.mix) * probs[c] + PERC_TUNE.mix * rule[c]);
+    // 学習していないドラム（タム・パーカッション・クラップ・シェイカー・クラッシュ）は規則のまま。
+    // ただし声マネのキックやスネアを横取りしやすいので控えめにする。
+    for (const c of ['tom', 'perc', 'clap', 'shaker', 'crash']) s[c] *= PERC_TUNE.other;
+    // 短い打撃音なら、ドラム以外（ボイスを除く）を控えめにする
+    for (const id of Object.keys(s)) {
+      const fam = CATEGORIES[id].family;
+      if (fam === 'tonal' || fam === 'fx') s[id] *= 1 - PERC_TUNE.strength * perc * (fam === 'tonal' ? 1 - 0.8 * pure : 1);
+    }
+  }
 
   const total = Object.values(s).reduce((a, b) => a + b, 0) || 1;
   return Object.entries(s)
